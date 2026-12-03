@@ -1,0 +1,122 @@
+==============================================================================
+中英文模板分缓存巡检 · 端到端自测（遵守/忽略 Vary 样例代理 + 未命中/失败）
+GATEWAY      = http://127.0.0.1:8000
+ORIGIN       = http://127.0.0.1:8001
+PROXY obey    = http://127.0.0.1:8002
+PROXY ignore  = http://127.0.0.1:8003
+PROXY nocache = http://127.0.0.1:8004
+UNREACHABLE   = http://127.0.0.1:9
+==============================================================================
+
+== I0  /docs / OpenAPI 巡检接口与样例代理目标健康 ==
+[PASS] I0-1    网关 /docs Swagger UI 可访问  | status=200, bytes=962
+[PASS] I0-2    OpenAPI 暴露 GET /api/inspect/targets 与 POST /api/inspect/vary-check  | paths=['/api/inspect/targets', '/api/inspect/vary-check']
+[PASS] I0-3    OpenAPI 含“缓存巡检”分组  | tags=['换版', '模板下发', '源站模拟', '源站观测', '系统', '缓存巡检', '缓存观测']
+[PASS] I0-4    巡检接口有请求体模型（InspectRunRequest）  | schema=#/components/schemas/InspectRunRequest
+[PASS] I0-5    targets 返回三个预设 vary-obey/vary-ignore/nocache  | targets=['nocache', 'vary-ignore', 'vary-obey']
+[PASS] I0-6    三个样例代理 /proxy/health 均经网关探测可达  | （compose 下代理与网关同时启动，轮询等待健康）
+[PASS] I0-7-vary-obey 预设 vary-obey 代理模式=vary-obey 且上游源站可达  | mode=vary-obey, upstream=True
+[PASS] I0-7-vary-ignore 预设 vary-ignore 代理模式=vary-ignore 且上游源站可达  | mode=vary-ignore, upstream=True
+[PASS] I0-7-nocache 预设 nocache 代理模式=nocache 且上游源站可达  | mode=nocache, upstream=True
+
+== I1  遵守 Vary 样例代理：双向命中 + 换语言取对（应 PASS） ==
+[PASS] I1-0    巡检 API HTTP 200 且返回报告  | HTTP 200, verdict=PASS
+[PASS] I1-1    总评 verdict=PASS（两个方向都证实命中且换语言取对）  | verdict=PASS | 两个方向均完成 预热→同语言复取证实 HIT（正文一致）→换语言取对正文；该代理按 Accept-Language 分开缓存中英文模板。
+[PASS] I1-2    报告含两个方向且并行、probe 地址各自独立  | summary={'directions_total': 2, 'confirmed': 2, 'contaminated': 0, 'insufficient_evidence': 0}, parallel=True
+[PASS] I1-zh-to-en-1 zh-to-en 方向状态 CONFIRMED  | status=CONFIRMED, problems=[]
+[PASS] I1-zh-to-en-2 专用地址为被检代理下 /inspect/templates/<probe_id> 且与 probe_id 一致  | address=http://127.0.0.1:8002/inspect/templates/inspa25a630baa70-z2e-126319, report_base=http://127.0.0.1:8002
+[PASS] I1-zh-to-en-3 预热 200 且正文含起始语言专属标记（全文字段扫描）  | status=200, markers={'zh': True, 'en': False, 'default': False}, marker_in_preview=True
+[PASS] I1-zh-to-en-4 专用模板响应带 Vary: Accept-Language 与 max-age  | vary='Accept-Language', cache-control='max-age=30'
+[PASS] I1-zh-to-en-5 同语言复取响应 X-Cache=HIT（代理命中被证实）  | x-cache=HIT, hit_confirmed=True
+[PASS] I1-zh-to-en-6 复取正文与预热字节完全一致（同哈希）  | warm_sha=60b68cb96483259d, ref_sha=60b68cb96483259d
+[PASS] I1-zh-to-en-7 换语言取件 200 且拿到对方语言标记、不含预热语言标记  | cross markers={'zh': False, 'en': True, 'default': False}, evidence={'status': 200, 'x_cache_raw': 'MISS', 'sha256_16': '206c4e06423cdafc', 'markers': {'zh': False, 'en': True, 'default': False}, 'expected_marker_present': True, 'warm_marker_present': False, 'body_identical_to_warm': False}
+[PASS] I1-zh-to-en-8 换语言正文与预热正文哈希不同、未判定串版  | contamination=False, cross_sha=206c4e06423cdafc
+[PASS] I1-zh-to-en-9 源站佐证：该独立地址恰好到达 2 次（预热+换语言，同语言 HIT 不回源）  | corroboration=2 buckets=['zh', 'en'] available=True
+[PASS] I1-en-to-zh-1 en-to-zh 方向状态 CONFIRMED  | status=CONFIRMED, problems=[]
+[PASS] I1-en-to-zh-2 专用地址为被检代理下 /inspect/templates/<probe_id> 且与 probe_id 一致  | address=http://127.0.0.1:8002/inspect/templates/inspa25a630baa70-e2z-df1c90, report_base=http://127.0.0.1:8002
+[PASS] I1-en-to-zh-3 预热 200 且正文含起始语言专属标记（全文字段扫描）  | status=200, markers={'zh': False, 'en': True, 'default': False}, marker_in_preview=True
+[PASS] I1-en-to-zh-4 专用模板响应带 Vary: Accept-Language 与 max-age  | vary='Accept-Language', cache-control='max-age=30'
+[PASS] I1-en-to-zh-5 同语言复取响应 X-Cache=HIT（代理命中被证实）  | x-cache=HIT, hit_confirmed=True
+[PASS] I1-en-to-zh-6 复取正文与预热字节完全一致（同哈希）  | warm_sha=b751b5eeee816e53, ref_sha=b751b5eeee816e53
+[PASS] I1-en-to-zh-7 换语言取件 200 且拿到对方语言标记、不含预热语言标记  | cross markers={'zh': True, 'en': False, 'default': False}, evidence={'status': 200, 'x_cache_raw': 'MISS', 'sha256_16': '3a2877ce698231ba', 'markers': {'zh': True, 'en': False, 'default': False}, 'expected_marker_present': True, 'warm_marker_present': False, 'body_identical_to_warm': False}
+[PASS] I1-en-to-zh-8 换语言正文与预热正文哈希不同、未判定串版  | contamination=False, cross_sha=3a2877ce698231ba
+[PASS] I1-en-to-zh-9 源站佐证：该独立地址恰好到达 2 次（预热+换语言，同语言 HIT 不回源）  | corroboration=2 buckets=['en', 'zh'] available=True
+[PASS] I1-9    两个方向使用不同 probe_id（不同地址分别预热中英文）  | probe_ids=['inspa25a630baa70-z2e-126319', 'inspa25a630baa70-e2z-df1c90']
+
+== I1b  直连遵守 Vary 代理 /proxy/cache 核对分键 ==
+[PASS] I1B-1   obey 代理 /proxy/health 200 且模式 vary-obey、上游可达  | HTTP 200, mode=vary-obey, upstream=True
+[PASS] I1B-2   obey 代理缓存键含 Accept-Language 维度（不是仅 URL）  | entries=4, keys=['inspa25a630baa70-z2e-126319||accept-language=zh-CN', 'inspa25a630baa70-e2z-df1c90||accept-language=en-US', 'inspa25a630baa70-z2e-126319||accept-language=en-US', 'inspa25a630baa70-e2z-df1c90||accept-language=zh-CN']
+[PASS] I1B-3   obey 代理累计 HIT 计数>=2（I1 两次同语言复取）  | metrics={'hit': 2, 'miss': 4, 'bypass': 0, 'upstream_error': 0, 'expired_refetch': 0, 'entries_stored': 4}
+
+== I2  忽略 Vary 样例代理：命中证实后换语言拿到预热正文（串版自测） ==
+[PASS] I2-0    巡检 API HTTP 200 并产出报告  | HTTP 200
+[PASS] I2-1    ★ 总评 verdict=CONTAMINATED（报告串版）  | verdict=CONTAMINATED | 2/2 个方向证实命中后发生串版：换语言取件拿到了预热的另一种语言正文（证据见对应方向 cross 步骤）。
+[PASS] I2-2    两个方向都判 CONTAMINATED 且污染方向计数=2  | summary={'directions_total': 2, 'confirmed': 0, 'contaminated': 2, 'insufficient_evidence': 0}
+[PASS] I2-3    总评理由中文明确包含“串版”  | 2/2 个方向证实命中后发生串版：换语言取件拿到了预热的另一种语言正文（证据见对应方向 cross 步骤）。
+[PASS] I2-zh-to-en-1 串版判定建立在命中已证实之上：同语言复取 X-Cache=HIT  | x-cache=HIT
+[PASS] I2-zh-to-en-2 ★ 换语言响应含预热语言标记（拿到预热的另一种语言正文）  | cross markers={'zh': True, 'en': False, 'default': False}, marker_in_preview=True
+[PASS] I2-zh-to-en-3 ★ 换语言正文与预热正文同哈希（代理按 URL 复用了缓存）  | warm=3132150837b2c5b8 cross=3132150837b2c5b8
+[PASS] I2-zh-to-en-4 换语言请求也被代理以 HIT 应答（错误缓存复用的直接头证据）  | cross x-cache=HIT, x-cache-key=inspad64e4250f6d-z2e-547bdf
+[PASS] I2-zh-to-en-5 方向 problems 明确记录串版  | problems=['★ 串版：换语言(en-US)响应中出现预热语言标记 PROBE-ZH-CONTENT 或与预热正文同哈希（warm_sha=3132150837b2c5b8）']
+[PASS] I2-zh-to-en-6 源站佐证：该地址仅预热 1 次到达（复取/换语言都被忽略 Vary 的缓存拦下）  | count=1 buckets=['zh']
+[PASS] I2-en-to-zh-1 串版判定建立在命中已证实之上：同语言复取 X-Cache=HIT  | x-cache=HIT
+[PASS] I2-en-to-zh-2 ★ 换语言响应含预热语言标记（拿到预热的另一种语言正文）  | cross markers={'zh': False, 'en': True, 'default': False}, marker_in_preview=True
+[PASS] I2-en-to-zh-3 ★ 换语言正文与预热正文同哈希（代理按 URL 复用了缓存）  | warm=5a5e1691b9b7cd8f cross=5a5e1691b9b7cd8f
+[PASS] I2-en-to-zh-4 换语言请求也被代理以 HIT 应答（错误缓存复用的直接头证据）  | cross x-cache=HIT, x-cache-key=inspad64e4250f6d-e2z-68196b
+[PASS] I2-en-to-zh-5 方向 problems 明确记录串版  | problems=['★ 串版：换语言(zh-CN)响应中出现预热语言标记 PROBE-EN-CONTENT 或与预热正文同哈希（warm_sha=5a5e1691b9b7cd8f）']
+[PASS] I2-en-to-zh-6 源站佐证：该地址仅预热 1 次到达（复取/换语言都被忽略 Vary 的缓存拦下）  | count=1 buckets=['en']
+
+== I2b  直连忽略 Vary 代理 /proxy/cache 核对 URL 单键 ==
+[PASS] I2B-1   bad 代理模式 vary-ignore，缓存键只有 probe_id（不含 Accept-Language）  | entries=2, keys=['inspad64e4250f6d-z2e-547bdf', 'inspad64e4250f6d-e2z-68196b']
+[PASS] I2B-2   bad 代理累计 HIT 计数>=4（I2 两方向：复取 2 + 错误换语言复用 2）  | metrics={'hit': 4, 'miss': 2, 'bypass': 0, 'upstream_error': 0, 'expired_refetch': 0, 'entries_stored': 2}
+
+== I3  不缓存样例代理：同语言复取仍 MISS（未命中自测 → 证据不足） ==
+[PASS] I3-0    巡检 API HTTP 200 并产出报告  | HTTP 200
+[PASS] I3-1    总评 verdict=INSUFFICIENT_EVIDENCE（无法证实命中）  | verdict=INSUFFICIENT_EVIDENCE | 2/2 个方向存在请求失败或无法证实命中/正文证据矛盾，按约定标记为证据不足，不能判定分缓存正确。
+[PASS] I3-2    两个方向均 INSUFFICIENT_EVIDENCE 且无串版误报  | summary={'directions_total': 2, 'confirmed': 0, 'contaminated': 0, 'insufficient_evidence': 2}
+[PASS] I3-zh-to-en-1 同语言复取 X-Cache=MISS/BYPASS，hit_confirmed=False  | x-cache=MISS, bypass=1, hit=False
+[PASS] I3-zh-to-en-2 问题说明包含“命中”证据不足原因  | problems=['同语言复取未命中缓存（X-Cache=MISS），无法证实代理命中']
+[PASS] I3-zh-to-en-3 换语言正文其实正确（但流程缺命中证据，不影响证据不足判定）  | cross evidence={'status': 200, 'x_cache_raw': 'MISS', 'sha256_16': '8b44ccdbf4bca78f', 'markers': {'zh': False, 'en': True, 'default': False}, 'expected_marker_present': True, 'warm_marker_present': False, 'body_identical_to_warm': False}
+[PASS] I3-zh-to-en-4 源站佐证：不缓存代理 3 个请求全部到达源站，桶序 温/温/换  | count=3 buckets=['zh', 'zh', 'en']
+[PASS] I3-en-to-zh-1 同语言复取 X-Cache=MISS/BYPASS，hit_confirmed=False  | x-cache=MISS, bypass=1, hit=False
+[PASS] I3-en-to-zh-2 问题说明包含“命中”证据不足原因  | problems=['同语言复取未命中缓存（X-Cache=MISS），无法证实代理命中']
+[PASS] I3-en-to-zh-3 换语言正文其实正确（但流程缺命中证据，不影响证据不足判定）  | cross evidence={'status': 200, 'x_cache_raw': 'MISS', 'sha256_16': '5153f53664136641', 'markers': {'zh': True, 'en': False, 'default': False}, 'expected_marker_present': True, 'warm_marker_present': False, 'body_identical_to_warm': False}
+[PASS] I3-en-to-zh-4 源站佐证：不缓存代理 3 个请求全部到达源站，桶序 温/温/换  | count=3 buckets=['en', 'en', 'zh']
+
+== I3b  直连 nocache 代理 /proxy/cache 核对不存条目 ==
+[PASS] I3B-1   nocache 代理健康且模式 nocache、上游可达  | mode=nocache, upstream=True
+[PASS] I3B-2   nocache 代理缓存条目数=0，bypass 计数>=6  | entries=0, metrics={'hit': 0, 'miss': 0, 'bypass': 6, 'upstream_error': 0, 'expired_refetch': 0, 'entries_stored': 0}
+
+== I4  custom 直连样例源站探针地址（代理层无 X-Cache 头 → 证据不足） ==
+[PASS] I4-0    custom 目标巡检 HTTP 200  | HTTP 200, verdict=INSUFFICIENT_EVIDENCE
+[PASS] I4-1    总评 INSUFFICIENT_EVIDENCE  | verdict=INSUFFICIENT_EVIDENCE
+[PASS] I4-zh-to-en-2 同语言复取响应无任何缓存状态头，hit_parsed=None（无法证实）  | headers=['cache-control', 'content-type', 'etag', 'vary', 'x-origin-request-id', 'x-probe-id', 'x-probe-language']
+[PASS] I4-zh-to-en-3 问题明确指出缺少缓存状态头  | problems=['同语言复取响应没有任何缓存状态头（如 X-Cache），无法证实代理命中']
+[PASS] I4-en-to-zh-2 同语言复取响应无任何缓存状态头，hit_parsed=None（无法证实）  | headers=['cache-control', 'content-type', 'etag', 'vary', 'x-origin-request-id', 'x-probe-id', 'x-probe-language']
+[PASS] I4-en-to-zh-3 问题明确指出缺少缓存状态头  | problems=['同语言复取响应没有任何缓存状态头（如 X-Cache），无法证实代理命中']
+
+== I5  custom 指向不可达代理（请求失败内化 → 证据不足） ==
+[PASS] I5-0    巡检 API 自身仍 HTTP 200（失败证据在报告内）  | HTTP 200
+[PASS] I5-1    总评 INSUFFICIENT_EVIDENCE  | verdict=INSUFFICIENT_EVIDENCE
+[PASS] I5-zh-to-en-2 预热步骤记录了连接错误且无响应  | error=ConnectError: All connection attempts failed
+[PASS] I5-zh-to-en-3 方向状态 INSUFFICIENT_EVIDENCE 且 problems 记录预热失败  | problems=['预热失败或正文无法识别：status=None, error=ConnectError: All connection attempts failed, 缺少标记 PROBE-ZH-CONTENT', '同语言复取请求失败：ConnectError: All connection attempts failed', '换语言取件请求失败：ConnectError: All connection attempts failed']
+[PASS] I5-en-to-zh-2 预热步骤记录了连接错误且无响应  | error=ConnectError: All connection attempts failed
+[PASS] I5-en-to-zh-3 方向状态 INSUFFICIENT_EVIDENCE 且 problems 记录预热失败  | problems=['预热失败或正文无法识别：status=None, error=ConnectError: All connection attempts failed, 缺少标记 PROBE-EN-CONTENT', '同语言复取请求失败：ConnectError: All connection attempts failed', '换语言取件请求失败：ConnectError: All connection attempts failed']
+
+== I6  巡检与正式模板缓存/正式模板日志完全隔离 ==
+[PASS] I6-0    隔离性巡检本身 PASS  | verdict=PASS
+[PASS] I6-1    巡检前后网关正式 CacheStore 的 hit/miss 计数不变（巡检不经 CacheStore）  | before hit/miss=0/0 after=0/0
+[PASS] I6-2    正式缓存中没有任何 probe/inspect 键（巡检不写正式缓存）  | cache keys=[]
+[PASS] I6-3    源站正式 /templates/inbound-label 日志条数巡检前后不变  | formal records before=0 after=0
+[PASS] I6-4    巡检全部请求地址都在专用 /inspect/templates/ 下，且不碰 /api/templates/inbound-label  | sample urls=['http://127.0.0.1:8002/inspect/templates/insp9077ceac8a22-z2e-dba409', 'http://127.0.0.1:8002/inspect/templates/insp9077ceac8a22-z2e-dba409', 'http://127.0.0.1:8002/inspect/templates/insp9077ceac8a22-z2e-dba409']
+[PASS] I6-5    巡检未调用任何管理/重置接口（报告中无 admin 写操作痕迹由调用链保证；此处校验报告结构完整）  | inspection_id=insp9077ceac8a22
+
+== I7  两个巡检 API 并发执行：4 个方向地址全部独立 ==
+[PASS] I7-1    两个并发巡检均 HTTP 200 且 PASS  | statuses=[200, 200], verdicts=['PASS', 'PASS'], wall=0.06s
+[PASS] I7-2    4 个并行方向的 probe_id 两两不同（并行巡检各用独立地址）  | probe_ids=['insp9ccf2bf8f4b2-z2e-d96063', 'insp9ccf2bf8f4b2-e2z-2d03ad', 'insp8e5c8e8f97b6-z2e-135de2', 'insp8e5c8e8f97b6-e2z-0dcfc1']
+[PASS] I7-3    4 个探针地址两两不同且均为专用地址  | addresses=['http://127.0.0.1:8002/inspect/templates/insp9ccf2bf8f4b2-z2e-d96063', 'http://127.0.0.1:8002/inspect/templates/insp9ccf2bf8f4b2-e2z-2d03ad', 'http://127.0.0.1:8002/inspect/templates/insp8e5c8e8f97b6-z2e-135de2', 'http://127.0.0.1:8002/inspect/templates/insp8e5c8e8f97b6-e2z-0dcfc1']
+
+==============================================================================
+INSPECT-SELF-TEST RESULT: 86 passed / 0 failed / 86 checks
+ALL INSPECT CHECKS PASSED ✅（obey=PASS / ignore=串版 / nocache+直连+不可达=证据不足）
+==============================================================================

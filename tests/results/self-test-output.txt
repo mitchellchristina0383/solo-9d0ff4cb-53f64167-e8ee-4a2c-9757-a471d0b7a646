@@ -45,18 +45,18 @@ health: HTTP 200 {'status': 'ok', 'gateway': 'ok', 'origin_reachable': True, 'or
 [PASS] S2-5    并发复验期间源站出现 1 个 pending 的 zh 请求  | pending=6
 [PASS] S2-6    复验请求携带发起时 ETag 的 If-None-Match: "zh-1"  | inm="zh-1"
 [PASS] S2-7    同一语言 6 个并发复验只向源站发出 1 次请求（单飞）  | origin zh requests since arm=1: [(6, '"zh-1"', 'pending')]
-[PASS] S2-8    网关缓存条目处于 revalidating 且等待者计数>=5  | entry={'key': 'zh', 'state': 'revalidating', 'etag': '"zh-1"', 'generation': 0, 'waiters': 5, 'body_bytes': 973, 'body_sha256_16': 'cc49af2c9a2c184e', 'body_preview': '============================================================ ⏎ 【中文模板 · 库房入库标签 / CHINESE EDITION】 ⏎ ', 'max_age': 2, 'expires_in_s': 0.0, 'last_outcome': '200', 'origin_request_id': '9007a99b'}
+[PASS] S2-8    网关缓存条目处于 revalidating 且等待者计数>=5  | entry={'key': 'zh', 'state': 'revalidating', 'etag': '"zh-1"', 'generation': 0, 'waiters': 5, 'body_bytes': 973, 'body_sha256_16': 'cc49af2c9a2c184e', 'body_preview': '============================================================ ⏎ 【中文模板 · 库房入库标签 / CHINESE EDITION】 ⏎ ', 'max_age': 2, 'expires_in_s': 0.0, 'last_outcome': '200', 'origin_request_id': '4cd0d9cb'}
 [PASS] S2-9    闸门释放成功  | HTTP 200
 [PASS] S2-10   6 个并发请求全部 200 且正文均为发起时选中的 ZH-v1（304 续用快照）  | statuses=[200, 200, 200, 200, 200, 200], distinct_bodies=1
 [PASS] S2-11   6 个调用方共享同一次 304 复验结果（X-Cache=REVALIDATED_304, commit=committed）  | x-cache=['REVALIDATED_304', 'REVALIDATED_304', 'REVALIDATED_304', 'REVALIDATED_304', 'REVALIDATED_304', 'REVALIDATED_304']
-[PASS] S2-12   源站最终仅记录 1 次 zh 复验且应答 304  | records=[(6, 304, '"zh-1"', 453)]
+[PASS] S2-12   源站最终仅记录 1 次 zh 复验且应答 304  | records=[(6, 304, '"zh-1"', 454)]
 [PASS] S2-13   网关单飞计数：5 个并发请求加入 leader 的 Future  | joined delta=5 (before=0, after=5)
-[PASS] S2-14   304 后条目重新 fresh 且 ETag 不变、TTL 续期  | entry={'key': 'zh', 'state': 'fresh', 'etag': '"zh-1"', 'generation': 0, 'waiters': 0, 'body_bytes': 973, 'body_sha256_16': 'cc49af2c9a2c184e', 'body_preview': '============================================================ ⏎ 【中文模板 · 库房入库标签 / CHINESE EDITION】 ⏎ ', 'max_age': 2, 'expires_in_s': 1.79, 'last_outcome': '304', 'origin_request_id': 'af44e72b'}
+[PASS] S2-14   304 后条目重新 fresh 且 ETag 不变、TTL 续期  | entry={'key': 'zh', 'state': 'fresh', 'etag': '"zh-1"', 'generation': 0, 'waiters': 0, 'body_bytes': 973, 'body_sha256_16': 'cc49af2c9a2c184e', 'body_preview': '============================================================ ⏎ 【中文模板 · 库房入库标签 / CHINESE EDITION】 ⏎ ', 'max_age': 2, 'expires_in_s': 1.79, 'last_outcome': '304', 'origin_request_id': 'bae20d6a'}
 [PASS] S2-15   续期后再请求直接 HIT  | X-Cache=HIT
 
 == S3 公版在途复验遇换版：迟到 304 不得让公版重新入缓存 ==
 [PASS] S3-0    公版预热 PUB-v1 成功  | cache=MISS
-[PASS] S3-1    default 条目存在且 fresh  | entry={'key': 'default', 'state': 'fresh', 'etag': '"pub-1"', 'generation': 0, 'waiters': 0, 'body_bytes': 973, 'body_sha256_16': 'ccff53e2a8556f94', 'body_preview': '============================================================ ⏎ 【公版模板 / PUBLIC GENERIC EDITION】 ⏎ ---------------', 'max_age': 10, 'expires_in_s': 10.0, 'last_outcome': '200', 'origin_request_id': 'fe33df04'}
+[PASS] S3-1    default 条目存在且 fresh  | entry={'key': 'default', 'state': 'fresh', 'etag': '"pub-1"', 'generation': 0, 'waiters': 0, 'body_bytes': 973, 'body_sha256_16': 'ccff53e2a8556f94', 'body_preview': '============================================================ ⏎ 【公版模板 / PUBLIC GENERIC EDITION】 ⏎ ---------------', 'max_age': 10, 'expires_in_s': 10.0, 'last_outcome': '200', 'origin_request_id': '5e3a74ac'}
 [PASS] S3-2    公版条目被强制置过期（保留正文/ETag 供复验）  | HTTP 200
 [PASS] S3-3    公版复验请求已在源站挂起  | pending seq=2
 [PASS] S3-4    在途复验携带 If-None-Match "pub-1"（发起时选中 ETag）  | inm="pub-1"
@@ -91,7 +91,7 @@ health: HTTP 200 {'status': 'ok', 'gateway': 'ok', 'origin_reachable': True, 'or
 == S5 慢回包旋钮端到端 ==
 [PASS] S5-0a   S5 前置：换版到 i18n  | HTTP 200
 [PASS] S5-0    经网关设置源站慢延迟 700ms 成功  | HTTP 200
-[PASS] S5-1    慢回包生效：网关请求耗时 >= ~0.65s 且正常返回 EN-v1  | elapsed=0.71s, status=200
+[PASS] S5-1    慢回包生效：网关请求耗时 >= ~0.65s 且正常返回 EN-v1  | elapsed=0.70s, status=200
 [PASS] S5-2    关闭延迟后请求快速返回 ZH-v1  | elapsed=0.004s
 
 ==============================================================================

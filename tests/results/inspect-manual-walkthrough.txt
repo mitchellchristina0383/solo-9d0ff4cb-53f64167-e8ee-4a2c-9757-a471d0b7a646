@@ -1,0 +1,112 @@
+############################################################################
+# 语言缓存巡检 · /docs 等价 curl 手工走查（真实执行于本沙箱）
+# 时间: 2026-12-03 10:22:59  Python: Python 3.11.2
+############################################################################
+
+===== 1) 网关 /docs 与 OpenAPI 中的巡检接口 =====
+$ curl -s http://127.0.0.1:8000/docs -o /dev/null -w "GET /docs -> HTTP %{http_code}"
+GET /docs -> HTTP 200
+$ curl -s http://127.0.0.1:8000/openapi.json
+巡检相关路径: ['/api/inspect/targets', '/api/inspect/vary-check']
+OpenAPI 标签: ['模板下发', '缓存巡检', '换版', '缓存观测', '源站模拟', '源站观测', '系统']
+summary: 中英文模板分缓存巡检：经样例代理走专用探针地址，双向验证命中与换语言取件
+样例代理 :8002 /docs -> HTTP 200
+样例代理 :8003 /docs -> HTTP 200
+样例代理 :8004 /docs -> HTTP 200
+
+===== 2) GET /api/inspect/targets（三个样例代理预设 + 健康） =====
+$ curl -s http://127.0.0.1:8000/api/inspect/targets
+- vary-obey   base=http://127.0.0.1:8002        reachable=True mode=vary-obey upstream=True
+- vary-ignore base=http://127.0.0.1:8003        reachable=True mode=vary-ignore upstream=True
+- nocache     base=http://127.0.0.1:8004        reachable=True mode=nocache upstream=True
+
+===== 3) POST /api/inspect/vary-check  target=vary-obey（遵守 Vary，应 PASS） =====
+$ curl -s -X POST http://127.0.0.1:8000/api/inspect/vary-check -H "Content-Type: application/json" -d {"target":"vary-obey"}
+verdict = PASS | 两个方向均完成 预热→同语言复取证实 HIT（正文一致）→换语言取对正文；该代理按 Accept-Language 分开缓存中英文模板。
+summary = {'directions_total': 2, 'confirmed': 2, 'contaminated': 0, 'insufficient_evidence': 0} duration_ms = 28
+  [CONFIRMED] zh-to-en: probe=insp724d4a62e038-z2e-946adf
+      refetch X-Cache=HIT hit_confirmed=True ref_sha=bd5feea7b1633bcb warm_sha=bd5feea7b1633bcb
+      cross markers={'zh': False, 'en': True, 'default': False} correct=True contamination=False origin=2次 ['zh', 'en']
+  [CONFIRMED] en-to-zh: probe=insp724d4a62e038-e2z-01de7e
+      refetch X-Cache=HIT hit_confirmed=True ref_sha=ffc59e034c6c6d17 warm_sha=ffc59e034c6c6d17
+      cross markers={'zh': True, 'en': False, 'default': False} correct=True contamination=False origin=2次 ['en', 'zh']
+
+===== 4) POST /api/inspect/vary-check  target=vary-ignore（忽略 Vary，应报串版） =====
+$ curl -s -X POST .../api/inspect/vary-check -d {"target":"vary-ignore"}
+verdict = CONTAMINATED | 2/2 个方向证实命中后发生串版：换语言取件拿到了预热的另一种语言正文（证据见对应方向 cross 步骤）。
+  [CONTAMINATED] zh-to-en: hit_confirmed=True contamination=True
+      换语言请求响应 X-Cache=HIT X-Cache-Key=inspc68e2d4c70bd-z2e-7586b4
+      换语言正文标记={'zh': True, 'en': False, 'default': False} warm_marker_present=True same_sha_as_warm=True
+      证据: ★ 串版：换语言(en-US)响应中出现预热语言标记 PROBE-ZH-CONTENT 或与预热正文同哈希（warm_sha=c5fad4ab209ba15d）
+      源站佐证: 仅 1 次到达 ['zh']
+  [CONTAMINATED] en-to-zh: hit_confirmed=True contamination=True
+      换语言请求响应 X-Cache=HIT X-Cache-Key=inspc68e2d4c70bd-e2z-c9c11e
+      换语言正文标记={'zh': False, 'en': True, 'default': False} warm_marker_present=True same_sha_as_warm=True
+      证据: ★ 串版：换语言(zh-CN)响应中出现预热语言标记 PROBE-EN-CONTENT 或与预热正文同哈希（warm_sha=e723dc70f1b5b696）
+      源站佐证: 仅 1 次到达 ['en']
+
+===== 5) POST /api/inspect/vary-check  target=nocache（不缓存，应证据不足） =====
+$ curl -s -X POST .../api/inspect/vary-check -d {"target":"nocache"}
+verdict = INSUFFICIENT_EVIDENCE | 2/2 个方向存在请求失败或无法证实命中/正文证据矛盾，按约定标记为证据不足，不能判定分缓存正确。
+  [INSUFFICIENT_EVIDENCE] zh-to-en: 同语言复取 X-Cache=MISS bypass=1 -> 同语言复取未命中缓存（X-Cache=MISS），无法证实代理命中
+  [INSUFFICIENT_EVIDENCE] en-to-zh: 同语言复取 X-Cache=MISS bypass=1 -> 同语言复取未命中缓存（X-Cache=MISS），无法证实代理命中
+
+===== 6) 代理层原始 curl 串版复现（忽略 Vary 的 :8003，固定演示地址 demo-bad-0001） =====
+--- 6a. 中文预热（第一次，MISS 回源） ---
+HTTP/1.1 200 OK
+vary: Accept-Language
+cache-control: max-age=30
+x-probe-language: zh
+x-cache: MISS
+x-cache-key: demo-bad-0001
+中文正文标记行:
+    probe_id     : demo-bad-0001
+    purpose      : language-cache-vary-inspection（专用巡检地址，勿与正式模板混用）
+    language     : zh
+    lang-marker  : PROBE-ZH-CONTENT
+    sequence     : warm -> same-language refetch(HIT) -> cross-language fetch
+    note         : 若换语言取件看到的是另一语言 lang-marker，说明代理忽略 Vary 发生串版。
+--- 6b. 同语言中文复取（应 HIT） ---
+HTTP/1.1 200 OK
+x-cache: HIT
+x-cache-key: demo-bad-0001
+--- 6c. 换英文取件（忽略 Vary -> 直接 HIT 中文正文 = 串版） ---
+HTTP/1.1 200 OK
+x-probe-language: zh
+x-cache: HIT
+x-cache-key: demo-bad-0001
+英文请求实际拿到的正文标记行（注意 lang-marker 仍是 PROBE-ZH-CONTENT）:
+    probe_id     : demo-bad-0001
+    purpose      : language-cache-vary-inspection（专用巡检地址，勿与正式模板混用）
+    language     : zh
+    lang-marker  : PROBE-ZH-CONTENT
+    sequence     : warm -> same-language refetch(HIT) -> cross-language fetch
+    note         : 若换语言取件看到的是另一语言 lang-marker，说明代理忽略 Vary 发生串版。
+>>> 串版确认：两次正文字节完全相同（zh 预热正文被 en 请求复用）
+
+===== 7) 代理层原始 curl 正确分版（遵守 Vary 的 :8002，固定演示地址 demo-ok-0001） =====
+--- 7a. 中文复取 ---
+HTTP/1.1 200 OK
+x-cache: HIT
+x-cache-key: demo-ok-0001||accept-language=zh-CN
+--- 7b. 换英文取件（Vary 分键 -> MISS 回源英文正文） ---
+HTTP/1.1 200 OK
+x-probe-language: en
+x-cache: MISS
+x-cache-key: demo-ok-0001||accept-language=en-US
+中文正文标记:
+    lang-marker  : PROBE-ZH-CONTENT
+    note         : 若换语言取件看到的是另一语言 lang-marker，说明代理忽略 Vary 发生串版。
+英文正文标记:
+    lang-marker  : PROBE-EN-CONTENT
+    note         : 若换语言取件看到的是另一语言 lang-marker，说明代理忽略 Vary 发生串版。
+>>> 分版确认：zh/en 各取所需、字节不同
+
+===== 8) 中文控制台 / 含巡检面板 =====
+GET / -> HTTP 200, bytes=20893
+控制台巡检按钮 btnInspectObey 出现次数: 2
+面板标题: 中英文分版缓存巡检（打印终端接入共享 HTTP 缓存前核对）
+
+############################################################################
+# 走查结束。结论：obey=PASS；ignore=CONTAMINATED（原始 curl 复现串版）；nocache=证据不足。
+############################################################################

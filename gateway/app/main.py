@@ -3,6 +3,11 @@
 面向打印终端的唯一业务入口：
     GET /api/templates/inbound-label  （按 Accept-Language 取模板，内部带缓存/复验/单飞）
 
+接入共享 HTTP 缓存前的分版巡检（在 Swagger /docs 中按“缓存巡检”标签可直接 Try it out）：
+    GET  /api/inspect/targets         列出遵守/忽略 Vary、不缓存三个样例代理及健康
+    POST /api/inspect/vary-check      经样例代理访问专用探针地址，双向核对
+                                      预热→同语言 HIT→换语言取对；PASS/串版/证据不足
+
 面向演练与自测的运维接口（在 Swagger /docs 中按标签分组，可直接 Try it out）：
     POST /api/admin/switch-mode            换版：公版 <-> 中英文分版（并做缓存代次失效）
     POST /api/admin/publish                发布某语言新版本（ETag 变化，温和过期对应分桶）
@@ -28,18 +33,38 @@ from pydantic import BaseModel, Field
 
 from . import config
 from .cache import CacheStore
+from .inspect import InspectionRunner
 from .lang import normalize_language
 from .origin_client import OriginClient, OriginUpstreamError
 
 _CONSOLE_HTML = Path(__file__).with_name("console.html").read_text(encoding="utf-8")
+
+#: 巡检 API 内置的三个样例代理预设（地址来自 config，Compose 中由服务名解析）。
+INSPECT_TARGET_PRESETS: dict[str, dict[str, str]] = {
+    "vary-obey": {
+        "base_url": config.INSPECT_PROXY_OBEY_URL,
+        "label": "遵守 Vary 的样例代理（按 Accept-Language 分键缓存，应判 PASS）",
+    },
+    "vary-ignore": {
+        "base_url": config.INSPECT_PROXY_IGNORE_URL,
+        "label": "忽略 Vary 的样例代理（仅按 URL 缓存，应判串版 CONTAMINATED）",
+    },
+    "nocache": {
+        "base_url": config.INSPECT_PROXY_NOCACHE_URL,
+        "label": "不缓存样例代理（每次 MISS，应判证据不足 INSUFFICIENT_EVIDENCE）",
+    },
+}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.origin = OriginClient(config.ORIGIN_BASE_URL, config.ORIGIN_READ_TIMEOUT_S)
     app.state.cache = CacheStore(config.GATEWAY_DEFAULT_MAX_AGE)
+    app.state.inspector = InspectionRunner(config.INSPECT_REQUEST_TIMEOUT_S)
     await app.state.origin.startup()
+    await app.state.inspector.startup()
     yield
+    await app.state.inspector.shutdown()
     await app.state.origin.shutdown()
 
 
@@ -54,12 +79,19 @@ app = FastAPI(
         "- 同一语言桶的并发复验单飞，源站只收到一次请求；\n"
         "- 304 只续用发起复验时选中的正文；换版后的迟到答复因缓存代次失效被拒绝回写；\n"
         "- 语言桶 `zh / en / default` 相互隔离，公版不会被迟到复验重新灌入。\n\n"
+        "**接入共享缓存前的分版巡检**：`POST /api/inspect/vary-check` 经样例代理访问"
+        "**专用探针地址** `/inspect/templates/{probe_id}`（响应带 `Vary: Accept-Language` 与 max-age），"
+        "用独立地址分别预热中文/英文，按“同语言复取证实 HIT → 换语言取对”双向核对；"
+        "可在本页直接试跑**遵守 Vary**（应 PASS）与**忽略 Vary**（应报串版）的样例代理，"
+        "请求失败或无法证实命中时返回 `INSUFFICIENT_EVIDENCE`。巡检不读写正式模板缓存。\n\n"
         "在本页（/docs）可直接：**取模板**（模板接口的 Accept-Language 头参数）、"
-        "**换版**（switch-mode / publish）、**模拟源站慢回包**（slow / gate）。"
+        "**换版**（switch-mode / publish）、**模拟源站慢回包**（slow / gate）、"
+        "**跑语言缓存巡检**（inspect/vary-check）。"
     ),
     lifespan=lifespan,
     openapi_tags=[
         {"name": "模板下发", "description": "打印终端调用的模板下载接口"},
+        {"name": "缓存巡检", "description": "接入共享 HTTP 缓存前的中英文分版巡检（经样例代理访问专用探针地址）"},
         {"name": "换版", "description": "公版/中英文分版切换与新版本发布"},
         {"name": "缓存观测", "description": "查看、置过期、清空网关缓存"},
         {"name": "源站模拟", "description": "慢回包延迟、确定性闸门、max-age 调整"},
@@ -111,6 +143,33 @@ class SlowRequest(BaseModel):
 class ConfigRequest(BaseModel):
     max_age: int | None = Field(default=None, ge=0, le=86400)
     delay_ms: int | None = Field(default=None, ge=0, le=60000)
+
+
+class InspectRunRequest(BaseModel):
+    target: Literal["vary-obey", "vary-ignore", "nocache", "custom"] = Field(
+        default="vary-obey",
+        description=(
+            "被检样例代理预设：`vary-obey`=遵守 Vary（:8002）、"
+            "`vary-ignore`=忽略 Vary（:8003，应报串版）、`nocache`=不缓存（:8004，应证据不足）；"
+            "`custom`=使用 `proxy_base_url` 指定的任意代理/缓存地址。"
+        ),
+    )
+    proxy_base_url: str | None = Field(
+        default=None,
+        description="target=custom 时必填，被检代理根地址，如 http://proxy-vary-bad:8002 或 http://origin:8001（直连源站=无命中头）",
+    )
+    directions: list[Literal["zh-to-en", "en-to-zh"]] = Field(
+        default_factory=lambda: ["zh-to-en", "en-to-zh"],
+        min_length=1,
+        description="巡检方向；默认两个方向都跑（zh 预热→en 取件，en 预热→zh 取件）",
+    )
+    parallel: bool = Field(
+        default=True, description="两个方向是否并行；并行时各方向使用独立 probe_id 地址"
+    )
+    timeout_s: float = Field(default=15.0, ge=1, le=60, description="每个探针请求的读超时秒数")
+    corroborate_origin: bool = Field(
+        default=True, description="是否用源站探针请求日志做回源次数佐证（只读）"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -189,6 +248,72 @@ async def get_inbound_label(
     if result.origin_request_id:
         headers["X-Origin-Request-Id"] = result.origin_request_id
     return Response(content=result.body, headers=headers)
+
+
+# --------------------------------------------------------------------------- #
+# 语言缓存分版巡检（接入共享 HTTP 缓存前的值班核对 API）
+# --------------------------------------------------------------------------- #
+@app.get(
+    "/api/inspect/targets",
+    tags=["缓存巡检"],
+    summary="列出内置样例代理目标及其健康/模式（供 /docs 与巡检脚本选择）",
+)
+async def inspect_targets(request: Request) -> dict[str, Any]:
+    inspector: InspectionRunner = request.app.state.inspector
+    targets: list[dict[str, Any]] = []
+    for name, meta in INSPECT_TARGET_PRESETS.items():
+        health = await inspector.proxy_health(meta["base_url"])
+        targets.append(
+            {
+                "target": name,
+                "base_url": meta["base_url"],
+                "description": meta["label"],
+                "health": health,
+            }
+        )
+    return {
+        "targets": targets,
+        "custom_hint": "POST /api/inspect/vary-check 时传 target=custom 与 proxy_base_url 可检任意代理",
+    }
+
+
+@app.post(
+    "/api/inspect/vary-check",
+    tags=["缓存巡检"],
+    summary="中英文模板分缓存巡检：经样例代理走专用探针地址，双向验证命中与换语言取件",
+    operation_id="inspectVarySeparation",
+)
+async def inspect_vary_check(body: InspectRunRequest, request: Request) -> dict[str, Any]:
+    inspector: InspectionRunner = request.app.state.inspector
+    origin: OriginClient = request.app.state.origin
+
+    if body.target == "custom":
+        base_url = (body.proxy_base_url or "").strip().rstrip("/")
+        if not base_url or not (base_url.startswith("http://") or base_url.startswith("https://")):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": "target=custom 时必须提供 http(s):// 开头的 proxy_base_url",
+                    "received": body.proxy_base_url,
+                },
+            )
+        target_name = "custom"
+    else:
+        base_url = INSPECT_TARGET_PRESETS[body.target]["base_url"]
+        target_name = body.target
+
+    report = await inspector.run(
+        target_name=target_name,
+        proxy_base_url=base_url,
+        directions=list(body.directions),
+        parallel=body.parallel,
+        timeout_s=body.timeout_s,
+        corroborate_origin=body.corroborate_origin,
+        origin_client=origin,
+    )
+    # 巡检本身总是“执行完成”并在报告中给出判定；HTTP 层保持 200，
+    # 让 /docs Try it out 与值班脚本都能拿到完整证据（失败已内化到 verdict）。
+    return report
 
 
 # --------------------------------------------------------------------------- #

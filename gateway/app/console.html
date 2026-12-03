@@ -151,6 +151,27 @@
     <p class="hint">命令行完整并发自测：<code>docker compose --profile test run --rm selftest</code>
       （无 Docker 时可用 <code>tests/run_local.sh</code>，结果见 <code>tests/results/</code>）。</p>
   </section>
+
+  <!-- 语言缓存巡检 -->
+  <section class="card full">
+    <h2>⑥ 中英文分版缓存巡检（打印终端接入共享 HTTP 缓存前核对）</h2>
+    <p class="desc">网关巡检 API <code>POST /api/inspect/vary-check</code> 经样例代理访问<strong>专用探针地址</strong>
+      <code>/inspect/templates/&lt;probe_id&gt;</code>（响应带 <code>Vary: Accept-Language</code> 与 <code>max-age</code>）。
+      两个方向并行、各用独立地址：<strong>预热起始语言 → 同语言复取证实 <code>X-Cache: HIT</code> 且正文一致 → 换语言取对正文</strong>。
+      遵守 Vary 的代理应 <span style="color:var(--ok)">PASS</span>；忽略 Vary 的代理会拿到预热的另一语言正文 →
+      <span style="color:var(--err)">CONTAMINATED（串版）</span>；不缓存/不可达/无命中头 →
+      <span style="color:var(--warn)">INSUFFICIENT_EVIDENCE（证据不足）</span>。巡检只用专用地址，不读写正式模板缓存。
+      也可在 <a href="/docs#/缓存巡检/inspectVarySeparation" target="_blank" style="color:var(--accent)">/docs 的“缓存巡检”标签</a> 手动 Try it out。</p>
+    <div class="row">
+      <button class="ok" id="btnInspectObey">巡检 · 遵守 Vary 代理（宿主 :8002）</button>
+      <button class="danger" id="btnInspectIgnore">巡检 · 忽略 Vary 代理（宿主 :8003）</button>
+      <button id="btnInspectNocache">巡检 · 不缓存代理（宿主 :8004）</button>
+    </div>
+    <div class="meta" id="inspectSummary">点击上方按钮开始双向巡检（zh→en 与 en→zh 并行，每方向独立 probe 地址）。</div>
+    <pre id="inspectOut">尚未执行巡检。</pre>
+    <p class="hint">巡检自测：<code>docker compose --profile test run --rm inspect-selftest</code>
+      或 <code>bash tests/run_inspect_local.sh</code>（86 项断言，含串版与未命中/证据不足用例）。</p>
+  </section>
 </main>
 
 <script>
@@ -286,6 +307,56 @@ $('btnReset').onclick = async () => {
   await Promise.all([refreshCache(), refreshOrigin(), refreshHealth()]);
   $('switchOut').textContent = '已一键重置。';
 };
+
+// ---- ⑥ 语言缓存分版巡检 ----------------------------------------------------
+const VERDICT_STYLE = {
+  PASS: 'color:var(--ok);font-weight:700',
+  CONTAMINATED: 'color:var(--err);font-weight:700',
+  INSUFFICIENT_EVIDENCE: 'color:var(--warn);font-weight:700',
+};
+async function runInspect(target) {
+  $('inspectSummary').textContent = `巡检中（target=${target}；两方向并行，各用独立 probe 地址）…`;
+  $('inspectOut').textContent = '请求中…';
+  const t0 = performance.now();
+  let status, data;
+  try {
+    ({ status, data } = await api('POST', '/api/inspect/vary-check', { target, parallel: true }));
+  } catch (e) {
+    $('inspectSummary').textContent = '巡检 API 调用失败：' + e;
+    return;
+  }
+  const ms = Math.round(performance.now() - t0);
+  const verdict = data.verdict || 'UNKNOWN';
+  $('inspectSummary').innerHTML =
+    `<span style="${VERDICT_STYLE[verdict] || ''}">总评：${esc(verdict)}</span>` +
+    ` ｜ HTTP ${status} ｜ 服务端耗时 ${data.duration_ms ?? '?'}ms / 前端 ${ms}ms<br>` +
+    esc(data.verdict_reason || '');
+  const lines = [];
+  lines.push(`inspection_id=${data.inspection_id}  target=${data.target?.preset}  base=${data.target?.proxy_base_url}`);
+  for (const d of data.directions || []) {
+    lines.push('');
+    lines.push(`■ ${d.label}  →  ${d.status}（hit_confirmed=${d.hit_confirmed}, contamination=${d.contamination_detected}）`);
+    lines.push(`  probe: ${d.probe_id}`);
+    lines.push(`  addr : ${d.address}`);
+    for (const s of d.steps || []) {
+      const r = s.response;
+      if (!r) { lines.push(`  - ${s.step}: 请求失败 ${s.error}`); continue; }
+      const h = r.headers || {};
+      lines.push(`  - ${s.step.padEnd(24)} HTTP ${r.status}  X-Cache=${(h['x-cache'] || '—').padEnd(7)} ` +
+        `sha=${r.body_sha256_16} markers=${JSON.stringify(r.language_markers)} ${s.elapsed_ms}ms`);
+    }
+    const oe = d.origin_corroboration || {};
+    if (oe.available) lines.push(`  源站佐证: 到达 ${oe.origin_request_count} 次, buckets=${JSON.stringify(oe.buckets)}`);
+    for (const p of d.problems || []) lines.push(`  ! ${p}`);
+  }
+  lines.push('');
+  lines.push('===== 完整 JSON 报告 =====');
+  lines.push(JSON.stringify(data, null, 2));
+  $('inspectOut').textContent = lines.join('\n');
+}
+$('btnInspectObey').onclick = () => runInspect('vary-obey');
+$('btnInspectIgnore').onclick = () => runInspect('vary-ignore');
+$('btnInspectNocache').onclick = () => runInspect('nocache');
 
 async function tick() { await refreshHealth(); refreshCache(); refreshOrigin(); }
 tick();

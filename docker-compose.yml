@@ -1,12 +1,20 @@
 # 库房打印终端标签模板网关 —— Docker Compose 编排
 #
 # 启动：
-#   docker compose up --build            # 启动 origin + gateway（前台看日志）
+#   docker compose up --build            # 启动 origin + gateway + 3 个 Vary 样例代理（前台看日志）
 #   docker compose up -d --build         # 后台启动
-#   浏览器打开 http://localhost:8000/docs （网关 Swagger）或 http://localhost:8000/ 控制台
+#   浏览器打开 http://localhost:8000/docs （网关 Swagger，含“缓存巡检”标签）
+#          或 http://localhost:8000/ 中文控制台
+#
+# 三个样例代理（同一镜像，PROXY_MODE 切换；容器内均监听 8002）：
+#   http://localhost:8002/docs  proxy-vary-ok    遵守 Vary（巡检应判 PASS）
+#   http://localhost:8003/docs  proxy-vary-bad    忽略 Vary（巡检应报串版）
+#   http://localhost:8004/docs  proxy-nocache   不缓存（巡检应判证据不足）
 #
 # 运行并发自测（一次性 test profile 容器）：
 #   docker compose --profile test run --rm selftest
+# 运行语言缓存巡检自测（串版 + 未命中 + 独立地址隔离）：
+#   docker compose --profile test run --rm inspect-selftest
 #
 # 仅做配置校验：
 #   docker compose config
@@ -21,6 +29,7 @@ services:
     container_name: label-origin
     environment:
       ORIGIN_MAX_AGE: "10"
+      PROBE_MAX_AGE: "30"
     ports:
       # 样例源站也暴露到宿主，便于直接观测；终端正常只走 gateway:8000
       - "8001:8001"
@@ -36,6 +45,85 @@ services:
       start_period: 2s
     restart: unless-stopped
 
+  # ------------------------------------------------------------------ #
+  # Vary 样例代理：三个角色共用同一构建上下文/镜像，仅 PROXY_MODE 不同。
+  # 容器内统一监听 8002，宿主分别映射 8002/8003/8004 -> 各容器 8002。
+  # ------------------------------------------------------------------ #
+  proxy-vary-ok:
+    build:
+      context: ./sample_proxy
+    image: label-sample-proxy:1.0
+    container_name: label-proxy-vary-ok
+    depends_on:
+      origin:
+        condition: service_healthy
+    environment:
+      PROXY_MODE: "vary-obey"
+      ORIGIN_BASE_URL: "http://origin:8001"
+    ports:
+      - "8002:8002"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8002/proxy/health', timeout=3).status == 200 else 1)"
+      interval: 3s
+      timeout: 4s
+      retries: 20
+      start_period: 3s
+    restart: unless-stopped
+
+  proxy-vary-bad:
+    build:
+      context: ./sample_proxy
+    image: label-sample-proxy:1.0
+    container_name: label-proxy-vary-bad
+    depends_on:
+      origin:
+        condition: service_healthy
+    environment:
+      PROXY_MODE: "vary-ignore"
+      ORIGIN_BASE_URL: "http://origin:8001"
+    ports:
+      - "8003:8002"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8002/proxy/health', timeout=3).status == 200 else 1)"
+      interval: 3s
+      timeout: 4s
+      retries: 20
+      start_period: 3s
+    restart: unless-stopped
+
+  proxy-nocache:
+    build:
+      context: ./sample_proxy
+    image: label-sample-proxy:1.0
+    container_name: label-proxy-nocache
+    depends_on:
+      origin:
+        condition: service_healthy
+    environment:
+      PROXY_MODE: "nocache"
+      ORIGIN_BASE_URL: "http://origin:8001"
+    ports:
+      - "8004:8002"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8002/proxy/health', timeout=3).status == 200 else 1)"
+      interval: 3s
+      timeout: 4s
+      retries: 20
+      start_period: 3s
+    restart: unless-stopped
+
   gateway:
     build:
       context: ./gateway
@@ -44,10 +132,20 @@ services:
     depends_on:
       origin:
         condition: service_healthy
+      proxy-vary-ok:
+        condition: service_healthy
+      proxy-vary-bad:
+        condition: service_healthy
+      proxy-nocache:
+        condition: service_healthy
     environment:
       ORIGIN_BASE_URL: "http://origin:8001"
       GATEWAY_DEFAULT_MAX_AGE: "10"
       ORIGIN_READ_TIMEOUT_S: "60"
+      # 巡检 API 的内置样例代理预设（Compose 网络内用服务名 + 容器端口 8002）
+      INSPECT_PROXY_OBEY_URL: "http://proxy-vary-ok:8002"
+      INSPECT_PROXY_IGNORE_URL: "http://proxy-vary-bad:8002"
+      INSPECT_PROXY_NOCACHE_URL: "http://proxy-nocache:8002"
     ports:
       - "8000:8000"
     healthcheck:
@@ -77,3 +175,31 @@ services:
       GATEWAY_BASE_URL: "http://gateway:8000"
       ORIGIN_BASE_URL: "http://origin:8001"
     command: ["python", "concurrency_check.py"]
+
+  inspect-selftest:
+    build:
+      context: ./tests
+    image: label-selftest:1.0
+    container_name: label-inspect-selftest
+    profiles: ["test"]
+    depends_on:
+      gateway:
+        condition: service_healthy
+      origin:
+        condition: service_healthy
+      proxy-vary-ok:
+        condition: service_healthy
+      proxy-vary-bad:
+        condition: service_healthy
+      proxy-nocache:
+        condition: service_healthy
+    environment:
+      GATEWAY_BASE_URL: "http://gateway:8000"
+      ORIGIN_BASE_URL: "http://origin:8001"
+      # 脚本 I1b/I2b/I3b 会直连三个样例代理的 /proxy/* 观测接口
+      PROXY_OBEY_URL: "http://proxy-vary-ok:8002"
+      PROXY_BAD_URL: "http://proxy-vary-bad:8002"
+      PROXY_NOCACHE_URL: "http://proxy-nocache:8002"
+      # 该不可达地址由网关在服务端发起探测；指向网关容器自身的关闭端口，立即拒绝
+      INSPECT_UNREACHABLE_URL: "http://127.0.0.1:9"
+    command: ["python", "inspect_check.py"]

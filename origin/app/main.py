@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 import uuid
 from collections import deque
@@ -34,6 +35,10 @@ from .negotiation import normalize_language
 
 GATE_WAIT_TIMEOUT_S = 30.0
 INITIAL_MAX_AGE = int(os.getenv("ORIGIN_MAX_AGE", "10"))
+# 巡检专用探针地址的 max-age（与正式模板的 ORIGIN_MAX_AGE 互不影响）。
+PROBE_MAX_AGE = int(os.getenv("PROBE_MAX_AGE", "30"))
+# probe_id 只允许字母数字/-/_，杜绝路径穿越与异常字符。
+PROBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 # 缓存/日志里使用的短变体码；ETag 形如 "pub-1" / "zh-2" / "en-1"。
 VARIANT_CODE = {"public": "pub", "zh": "zh", "en": "en"}
@@ -80,6 +85,39 @@ def render_template(variant: str, version: int) -> str:
         "============================================================\n"
     )
 
+
+# 巡检专用探针正文：每种语言带唯一、互不含的标记，便于巡检 API 判定串版。
+PROBE_MARKER = {
+    "zh": "PROBE-ZH-CONTENT",
+    "en": "PROBE-EN-CONTENT",
+    "default": "PROBE-DEFAULT-CONTENT",
+}
+PROBE_LANG_LABEL = {
+    "zh": "中文巡检探针 / CHINESE INSPECTION PROBE",
+    "en": "English Inspection Probe Template",
+    "default": "Generic Inspection Probe Template",
+}
+
+
+def render_probe(probe_id: str, bucket: str) -> str:
+    """渲染巡检专用模板正文（含唯一 probe_id 与语言标记；同地址同语言字节稳定）。"""
+    marker = PROBE_MARKER[bucket]
+    banner = PROBE_LANG_LABEL[bucket]
+    return (
+        "############################################################\n"
+        f"# {banner}\n"
+        "############################################################\n"
+        f"probe_id     : {probe_id}\n"
+        "purpose      : language-cache-vary-inspection（专用巡检地址，勿与正式模板混用）\n"
+        f"language     : {bucket}\n"
+        f"lang-marker  : {marker}\n"
+        "vary         : Accept-Language\n"
+        f"cache        : Cache-Control max-age={PROBE_MAX_AGE}\n"
+        "sequence     : warm -> same-language refetch(HIT) -> cross-language fetch\n"
+        "note         : 若换语言取件看到的是另一语言 lang-marker，说明代理忽略 Vary 发生串版。\n"
+        "############################################################\n"
+    )
+
 @dataclass
 class OriginState:
     mode: Literal["public", "i18n"] = "public"
@@ -94,6 +132,10 @@ class OriginState:
     in_flight: int = 0
     counters: dict[str, int] = field(default_factory=dict)
     gate_event: asyncio.Event | None = None
+    # 巡检专用探针请求日志（与正式模板请求日志分开，供巡检 API 做回源次数佐证）。
+    probe_requests: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=400))
+    probe_seq: int = 0
+    probe_total_requests: int = 0
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -108,6 +150,9 @@ class OriginState:
             "total_template_requests": self.total_template_requests,
             "in_flight": self.in_flight,
             "request_log_size": len(self.requests),
+            "probe_max_age": PROBE_MAX_AGE,
+            "probe_total_requests": self.probe_total_requests,
+            "probe_request_log_size": len(self.probe_requests),
         }
 
 
@@ -264,6 +309,62 @@ async def get_inbound_label(request: Request) -> Response:
 
 
 # --------------------------------------------------------------------------- #
+# 巡检专用探针模板（独立地址 / 独立日志，绝不与正式 inbound-label 缓存混用）
+# --------------------------------------------------------------------------- #
+@app.get(
+    "/inspect/templates/{probe_id}",
+    tags=["巡检专用模板"],
+    summary="巡检专用模板地址：按 Accept-Language 返回中/英文探针正文，带 Vary 与 max-age",
+    operation_id="get_inspect_probe",
+)
+async def get_inspect_probe(probe_id: str, request: Request) -> Response:
+    if not PROBE_ID_RE.match(probe_id):
+        return JSONResponse(status_code=400, content={"detail": "probe_id 仅允许 4-64 位字母/数字/-/_"})
+
+    accept_language = request.headers.get("accept-language")
+    bucket = normalize_language(accept_language)
+    state.probe_seq += 1
+    rec = {
+        "seq": state.probe_seq,
+        "id": uuid.uuid4().hex[:8],
+        "ts": round(time.time(), 3),
+        "probe_id": probe_id,
+        "path": f"/inspect/templates/{probe_id}",
+        "lang_header": accept_language or "",
+        "bucket": bucket,
+        "status": 200,
+        "request_id": f"probe-{state.probe_seq}",
+    }
+    state.probe_requests.append(rec)
+    state.probe_total_requests += 1
+    bump(f"probe:{bucket}:200")
+
+    body = render_probe(probe_id, bucket)
+    headers = {
+        "ETag": f'"probe-{bucket}-1"',
+        "Vary": "Accept-Language",
+        "Cache-Control": f"max-age={PROBE_MAX_AGE}",
+        "X-Probe-Id": probe_id,
+        "X-Probe-Language": bucket,
+        "X-Origin-Request-Id": rec["request_id"],
+    }
+    return PlainTextResponse(body, media_type="text/plain; charset=utf-8", headers=headers)
+
+
+@app.get("/admin/probe/requests", tags=["巡检观测"], summary="巡检探针请求日志（可按 probe_id 过滤，佐证代理是否回源）")
+async def admin_probe_requests(probe_id: str | None = None, limit: int = 200) -> dict[str, Any]:
+    limit = max(1, min(limit, 400))
+    items = list(state.probe_requests)
+    if probe_id:
+        items = [r for r in items if r.get("probe_id") == probe_id]
+    return {
+        "requests": items[-limit:],
+        "seq": state.probe_seq,
+        "total": state.probe_total_requests,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # 运维 / 模拟接口
 # --------------------------------------------------------------------------- #
 @app.get("/", tags=["元信息"], summary="源站信息")
@@ -274,6 +375,7 @@ async def root() -> JSONResponse:
             "description": "库房入库标签样例源站",
             "docs": "/docs",
             "template": "/templates/inbound-label",
+            "inspect_probe": "/inspect/templates/{probe_id}",
             "admin": [
                 "GET /admin/state",
                 "POST /admin/mode",
@@ -284,6 +386,7 @@ async def root() -> JSONResponse:
                 "POST /admin/gate/release",
                 "GET /admin/requests",
                 "POST /admin/requests/clear",
+                "GET /admin/probe/requests",
                 "POST /admin/reset",
             ],
         }
@@ -382,6 +485,9 @@ async def reset() -> dict[str, Any]:
     state.total_template_requests = 0
     state.in_flight = 0
     state.counters.clear()
+    state.probe_requests.clear()
+    state.probe_seq = 0
+    state.probe_total_requests = 0
     if state.gate_event is not None:
         state.gate_event.set()
     return state.snapshot()
